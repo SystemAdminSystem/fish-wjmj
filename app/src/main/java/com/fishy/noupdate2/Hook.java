@@ -1,6 +1,12 @@
 package com.fishy.noupdate2;
 
+import android.app.Activity;
+import android.app.Application;
 import android.content.Context;
+import android.os.Bundle;
+import android.webkit.WebResourceResponse;
+
+import java.lang.reflect.Field;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -9,117 +15,210 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * 无间梦境 (com.funnygames.escape.wjmj) resproxy 更新检测绕过
+ * 无间梦境 (com.funnygames.escape.wjmj) resproxy 更新检测绕过 + 屏上诊断
  *
- * 真实链路（由 classes4.dex 反编译确认）：
+ * 引擎实测：Cordova WebView，启动页是 assets/www/index.html
+ * 资源层是自研 resproxy（libresproxy.so），与"版本号"无关。
  *
- *   assets/www/index.html
- *     cordova.plugins.resproxy.detectUpdate(idxName, cb)
- *       -> ResProxy.execute("detectUpdate", args, callbackContext)
- *       -> ResProxy.DetectUpdate(String, DetectUpdateCallback)     [native stub]
- *       -> ResProxy.NativeDetectUpdate(...)                        [JNI]
- *       -> DetectUpdateCallback.Run(int bytesDownload, int flags)   [abstract, native 实现]
- *          ^ 这里不能 hook：JNI 已注册函数指针，绕过 Java 分派
- *       -> ResProxy$$ExternalSyntheticLambda0.Run(II)
- *          0x0000 if-nez v7, +7         <- bytesDownload != 0 就跳去下载
- *          0x0004 iget-object m_loadedIndexes
- *          0x0008 Set.add(idxName)
- *          0x000e StringBuilder("https://localhost/" + idxName + "/")
- *          0x005c PluginResult(Status, baseUrl).sendPluginResult()
- *       -> ResProxy.lambda$execute$0$...(String, CallbackContext, int, int)
- *
- * 结论：Lambda0.Run 的 args[0] 就是 bytesDownload，
- *       改成 0 -> 走"已是最新、直接使用本地 https://localhost/<idx>/"分支。
+ * 链路（classes4.dex）：
+ *   detectUpdate(idx, cb)
+ *     -> ResProxy.execute("detectUpdate", args, cb)
+ *     -> ResProxy.DetectUpdate(String, DetectUpdateCallback)   [native stub, code=0]
+ *     -> NativeDetectUpdate                                     [JNI]
+ *     -> DetectUpdateCallback.Run(int,int)                      抽象+JNI函数指针，hook 无效
+ *     -> ResProxy$$ExternalSyntheticLambda0.Run(II)   ← 唯一有效拦截点
+ *          f$0=ResProxy  f$1=idxName  f$2=CallbackContext
+ *          if-nez bytesDownload -> Set.add(idx) ; baseUrl="https://localhost/"+idx+"/"
+ *     -> lambda$execute$0$...(String, CallbackContext, int, int)
+ *     -> WebView 加载 https://localhost/app100/index.html
+ *     -> ResProxy.shouldInterceptRequest(...)
+ *          s_instance==null -> "resproxy not ready yet"
+ *          BeginProcessResRequest()==false -> "file not found" (404)
  */
 public class Hook implements IXposedHookLoadPackage {
 
     static final String GAME = "com.funnygames.escape.wjmj";
-    static final String CLS_LAMBDA0 =
-            "com.nowheregames.resproxy.ResProxy$$ExternalSyntheticLambda0";
-    static final String CLS_RESPROXY =
-            "com.nowheregames.resproxy.ResProxy";
+    static final String LAMBDA0 = "com.nowheregames.resproxy.ResProxy$$ExternalSyntheticLambda0";
+    static final String RESPROXY = "com.nowheregames.resproxy.ResProxy";
+
+    /** true = 把 bytesDownload 钉成 0；false = 只观察 */
+    static final boolean FORCE_ZERO = true;
+
+    static Context CTX;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) {
         if (!GAME.equals(lp.packageName)) return;
-
         final ClassLoader cl = lp.classLoader;
-        L.i("=== loaded into " + lp.packageName + " pid=" + android.os.Process.myPid());
 
+        // ---- 1. 尽早拿到 Context，挂 Activity 生命周期，建悬浮面板 ----
         try {
-            XposedHelpers.findAndHookMethod("android.app.Application", cl, "attach",
-                    Context.class, new XC_MethodHook() {
+            XposedHelpers.findAndHookMethod(Application.class, "attach", Context.class,
+                    new XC_MethodHook() {
                         @Override protected void afterHookedMethod(MethodHookParam p) {
-                            L.init((Context) p.args[0]);
-                            L.i("context ready");
+                            CTX = (Context) p.args[0];
+                            L.bind(CTX);
+                            XposedHelpers.findAndHookMethod(Application.class,
+                                    "registerActivityLifecycleCallbacks", cl,
+                                    Application.ActivityLifecycleCallbacks.class,
+                                    new XC_MethodHook() {
+                                        @Override protected void beforeHookedMethod(MethodHookParam q) {
+                                            final Application.ActivityLifecycleCallbacks orig =
+                                                    (Application.ActivityLifecycleCallbacks) q.args[0];
+                                            q.args[0] = new Application.ActivityLifecycleCallbacks() {
+                                                public void onActivityCreated(Activity a, Bundle b) {
+                                                    orig.onActivityCreated(a, b);
+                                                    L.h("ActivityCreated " + a.getClass().getSimpleName());
+                                                    HUD.attach(a);
+                                                }
+                                                public void onActivityStarted(Activity a) {
+                                                    orig.onActivityStarted(a); HUD.attach(a);
+                                                }
+                                                public void onActivityResumed(Activity a) {
+                                                    orig.onActivityResumed(a); HUD.attach(a);
+                                                }
+                                                public void onActivityPaused(Activity a) { orig.onActivityPaused(a); }
+                                                public void onActivityStopped(Activity a) { orig.onActivityStopped(a); }
+                                                public void onActivitySaveInstanceState(Activity a, Bundle b) { orig.onActivitySaveInstanceState(a, b); }
+                                                public void onActivityDestroyed(Activity a) { orig.onActivityDestroyed(a); }
+                                            };
+                                        }
+                                    });
+                            L.i("lifecycle hooked");
                         }
                     });
         } catch (Throwable t) { L.e("attach", t); }
 
-        // 主攻点
-        hookLambda0(cl);
-        // 内层兜底（同一份 int 会再传一次）
-        hookInner(cl);
-        // 调试：把每次 cordova exec 的动作打出来
-        hookExecute(cl);
+        // 有些包 Application 走 attachBaseContext，再兜一层
+        try {
+            XposedHelpers.findAndHookMethod(Application.class, "attachBaseContext", Context.class,
+                    new XC_MethodHook() {
+                        @Override protected void afterHookedMethod(MethodHookParam p) {
+                            if (CTX == null) { CTX = (Context) p.args[0]; L.bind(CTX); }
+                        }
+                    });
+        } catch (Throwable t) {}
 
-        L.i("hooks installed");
+        hookExecute(cl);
+        hookLambda0(cl);
+        hookStart(cl);
+        hookIntercept(cl);
+        hookBeginProcess(cl);
+
+        L.i("hooks installed FORCE_ZERO=" + FORCE_ZERO);
     }
 
-    /** ★ 核心：Lambda0.Run(int bytesDownload, int flags) */
+    // ---------------- 每个 cordova action ----------------
+    private void hookExecute(ClassLoader cl) {
+        try {
+            XposedBridge.hookAllMethods(XposedHelpers.findClass(RESPROXY, cl), "execute",
+                    new XC_MethodHook() {
+                        @Override protected void beforeHookedMethod(MethodHookParam p) {
+                            L.h("> exec " + p.args[0] + " " + p.args[1]);
+                        }
+                    });
+            L.h("hook execute ok");
+        } catch (Throwable t) { L.e("hook execute", t); }
+    }
+
+    // ---------------- 核心点 ----------------
     private void hookLambda0(ClassLoader cl) {
         try {
-            Class<?> c = XposedHelpers.findClass(CLS_LAMBDA0, cl);
+            Class<?> c = XposedHelpers.findClass(LAMBDA0, cl);
             XposedBridge.hookAllMethods(c, "Run", new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam p) {
                     try {
-                        int orig = ((Number) p.args[0]).intValue();
+                        String idx = "?";
+                        try { idx = String.valueOf(XposedHelpers.getObjectField(p.thisObject, "f$1")); }
+                        catch (Throwable ignore) {}
+                        int bytes = ((Number) p.args[0]).intValue();
                         int flags = ((Number) p.args[1]).intValue();
-                        L.i("Lambda0.Run bytes=" + orig + " flags=" + flags);
-                        if (orig != 0) {
-                            L.i("  >>> 强制改为 0（已是最新，用本地资源）");
+                        if (bytes == 0) {
+                            L.h("Detect " + idx + " bytes=0 (已最新)");
+                        } else {
+                            L.h("Detect " + idx + " bytes=" + bytes + " flags=" + flags
+                                    + (FORCE_ZERO ? "  ->0" : ""));
+                            if (FORCE_ZERO) p.args[0] = 0;
                         }
-                        p.args[0] = 0;
-                    } catch (Throwable t) { L.e("lambda0 body", t); }
+                    } catch (Throwable t) { L.e("lambda0", t); }
                 }
             });
-            L.i("hooked " + CLS_LAMBDA0 + ".Run");
+            L.h("hook Lambda0 ok");
         } catch (Throwable t) { L.e("hook Lambda0", t); }
     }
 
-    /** 内层 lambda：args = [idxName, CallbackContext, bytesDownload, flags] */
-    private void hookInner(ClassLoader cl) {
+    // ---------------- Start / NativeStart ----------------
+    private void hookStart(ClassLoader cl) {
         try {
-            Class<?> c = XposedHelpers.findClass(CLS_RESPROXY, cl);
-            XposedBridge.hookAllMethods(c,
-                    "lambda$execute$0$com-nowheregames-resproxy-ResProxy",
+            XposedBridge.hookAllMethods(XposedHelpers.findClass(RESPROXY, cl), "Start",
                     new XC_MethodHook() {
-                        @Override protected void beforeHookedMethod(MethodHookParam p) {
-                            try {
-                                if (p.args.length >= 3) {
-                                    int v = ((Number) p.args[2]).intValue();
-                                    L.i("inner lambda idx=" + p.args[0] + " bytes=" + v);
-                                    p.args[2] = 0;
-                                }
-                            } catch (Throwable t) {}
+                        @Override protected void afterHookedMethod(MethodHookParam p) {
+                            L.h("Start -> " + p.getResult() + " region=" + p.args[1]
+                                    + " realm=" + p.args[2]);
                         }
                     });
-            L.i("hooked inner lambda");
-        } catch (Throwable t) { L.e("hook inner", t); }
+        } catch (Throwable t) { L.e("hook Start", t); }
+        try {
+            XposedBridge.hookAllMethods(XposedHelpers.findClass(RESPROXY, cl), "NativeStart",
+                    new XC_MethodHook() {
+                        @Override protected void afterHookedMethod(MethodHookParam p) {
+                            L.h("NativeStart -> " + p.getResult());
+                        }
+                    });
+        } catch (Throwable t) {}
     }
 
-    /** 只做日志：把 cordova 收到的 action 和参数打出来，便于确认关卡检测走的是哪条 */
-    private void hookExecute(ClassLoader cl) {
+    // ---------------- WebView 拦截 ----------------
+    private void hookIntercept(ClassLoader cl) {
         try {
-            Class<?> c = XposedHelpers.findClass(CLS_RESPROXY, cl);
-            XposedBridge.hookAllMethods(c, "execute", new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
-                    try {
-                        L.i("exec action=" + p.args[0] + " args=" + p.args[1]);
-                    } catch (Throwable t) {}
-                }
-            });
-            L.i("hooked execute (log only)");
-        } catch (Throwable t) { L.e("hook execute", t); }
+            XposedBridge.hookAllMethods(XposedHelpers.findClass(RESPROXY, cl), "shouldInterceptRequest",
+                    new XC_MethodHook() {
+                        @Override protected void afterHookedMethod(MethodHookParam p) {
+                            L.h("< " + shortUrl(String.valueOf(p.args[2])) + " => " + describe(p.getResult()));
+                        }
+                    });
+        } catch (Throwable t) { L.e("hook intercept", t); }
+
+        try {
+            XposedBridge.hookAllMethods(XposedHelpers.findClass(RESPROXY, cl), "handle",
+                    new XC_MethodHook() {
+                        @Override protected void afterHookedMethod(MethodHookParam p) {
+                            L.h("handle " + shortUrl(String.valueOf(p.args[0])) + " => " + describe(p.getResult()));
+                        }
+                    });
+        } catch (Throwable t) {}
+    }
+
+    // ---------------- 本地资源命中判断 ----------------
+    private void hookBeginProcess(ClassLoader cl) {
+        try {
+            XposedBridge.hookAllMethods(XposedHelpers.findClass(RESPROXY, cl), "BeginProcessResRequest",
+                    new XC_MethodHook() {
+                        @Override protected void afterHookedMethod(MethodHookParam p) {
+                            L.h("BeginProcess idx=" + p.args[0] + " path=" + p.args[1]
+                                    + " => " + p.getResult());
+                        }
+                    });
+        } catch (Throwable t) { L.e("hook BeginProcess", t); }
+    }
+
+    private static String shortUrl(String u) {
+        if (u == null) return "null";
+        String s = u.replace("https://localhost/", "/");
+        return s.length() > 60 ? s.substring(0, 60) + "…" : s;
+    }
+
+    private static String describe(Object r) {
+        if (r == null) return "null";
+        try {
+            Field f = WebResourceResponse.class.getDeclaredField("mStatusCode");
+            f.setAccessible(true);
+            Object code = f.get(r);
+            Field f2 = WebResourceResponse.class.getDeclaredField("mReasonPhrase");
+            f2.setAccessible(true);
+            return code + " " + f2.get(r);
+        } catch (Throwable t) {
+            return r.getClass().getSimpleName();
+        }
     }
 }
