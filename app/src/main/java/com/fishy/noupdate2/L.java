@@ -3,35 +3,37 @@ package com.fishy.noupdate2;
 import android.content.Context;
 import android.util.Log;
 
-import java.io.File;
-import java.io.FileWriter;
-import java.text.SimpleDateFormat;
-import java.util.Date;
-import java.util.Locale;
-
+/**
+ * 日志双写：HUD（屏幕上能看能复制） + logcat（如果哪天能抓到）。
+ * 不再写文件 —— 不是 root 注入，写文件对使用没有意义。
+ */
 public final class L {
-    static final String TAG = "FishRP";
-    private static File f;
-    private static final SimpleDateFormat F = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US);
 
-    static synchronized void init(Context c) {
-        if (c == null || f != null) return;
-        try {
-            File d = c.getExternalFilesDir(null);
-            if (d == null) d = c.getFilesDir();
-            f = new File(d, "resproxy.log");
-            w("=== " + new Date() + " ===");
-        } catch (Throwable t) {}
+    static final String TAG = "FishRP";
+    private static Context CTX;
+
+    static void bind(Context c) {
+        if (c == null) return;
+        CTX = c.getApplicationContext();
+        HUD.add("=== FishRP v2  " + c.getPackageName() + " ===");
     }
 
-    static void i(String m) { Log.i(TAG, m); w("I " + m); }
-    static void e(String m) { Log.e(TAG, m); w("E " + m); }
-    static void e(String m, Throwable t) { e(m + " : " + t); }
+    static void i(String m) {
+        Log.i(TAG, m);
+        HUD.add(m);
+    }
 
-    private static void w(String m) {
-        if (f == null) return;
-        try (FileWriter o = new FileWriter(f, true)) {
-            o.write(F.format(new Date()) + " " + m + "\n");
-        } catch (Throwable t) {}
+    static void e(String m) {
+        Log.e(TAG, m);
+        HUD.add("E " + m);
+    }
+
+    static void e(String m, Throwable t) {
+        e(m + " : " + t);
+    }
+
+    /** 只在日志面板里显示，不刷 logcat */
+    static void h(String m) {
+        HUD.add(m);
     }
 }
