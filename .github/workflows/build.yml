@@ -12,15 +12,38 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
+
       - name: Keystore
         run: |
-          keytool -genkeypair -v -keystore app/fish.jks -storepass fish123456 \
-            -keypass fish123456 -alias fish -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=fish, OU=fish, O=fish, L=fish, ST=fish, C=CN"
+          if [ -f app/fish.jks.b64 ]; then
+            echo "使用仓库内固定签名"
+            base64 -d app/fish.jks.b64 > app/fish.jks
+          else
+            echo "首次生成签名（之后将固定）"
+            keytool -genkeypair -v -keystore app/fish.jks -storepass fish123456 \
+              -keypass fish123456 -alias fish -keyalg RSA -keysize 2048 -validity 36500 \
+              -dname "CN=fish, OU=fish, O=fish, L=fish, ST=fish, C=CN"
+            base64 app/fish.jks > app/fish.jks.b64
+          fi
+          echo "--- 证书指纹 ---"
+          keytool -list -v -keystore app/fish.jks -storepass fish123456 | grep -E "SHA1:|SHA256:|MD5:" || true
+
       - uses: gradle/actions/setup-gradle@v3
         with: { gradle-version: '8.5' }
+
       - run: gradle :app:assembleRelease --no-daemon --stacktrace
+
+      - name: 签名信息
+        run: |
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
+          echo "APK=$APK"
+          ls -la "$APK"
+          unzip -p "$APK" META-INF/*.RSA > /tmp/cert.rsa 2>/dev/null && \
+            keytool -printcert -file /tmp/cert.rsa | head -20 || true
+
       - uses: actions/upload-artifact@v4
         with:
           name: FishWjmj-apk
-          path: app/build/outputs/apk/release/*.apk
+          path: |
+            app/build/outputs/apk/release/*.apk
+            app/fish.jks.b64
