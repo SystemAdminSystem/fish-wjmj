@@ -46,8 +46,6 @@ public class Hook implements IXposedHookLoadPackage {
         final ClassLoader cl = lp.classLoader;
 
         try {
-            Activity a = null; // placeholder
-        } catch (Throwable ignore) {}
 
         // ---- Context + 面板轮询 ----
         try {
@@ -116,7 +114,6 @@ public class Hook implements IXposedHookLoadPackage {
         } catch (Throwable t) { L.e("hook Start", t); }
 
         try {
-            Class<?> rp = XposedHelpers.findClass(RESPROXY, null);
             XposedBridge.hookAllMethods(rp, "NativeStart", new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam p) {
                     L.i("NativeStart -> " + p.getResult());
