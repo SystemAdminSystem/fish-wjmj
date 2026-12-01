@@ -24,10 +24,15 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 /**
  * 无间梦境 (com.funnygames.escape.wjmj)
  *
- * 三件事绑定在一起：
- *   A. 修复「联网但无外网时无限加载」 —— DetectUpdate 短路 + CDN 列表清空
- *   B. 修复「进 app100 后链接错误 404」 —— 本地回填 WebResourceResponse
- *   C. 屏上面板，可复制日志（无权限，无 root）
+ * 【修复的功能，不是检测】
+ *   1. 联网但无外网时卡在启动页无限加载
+ *      -> DetectUpdate 整个短路，不再进 native 联网，直接回调 Run(0,0)
+ *      -> Start 的 CDN 列表清空，跳过所有 CDN 探测
+ *      结果：有网无网都能立刻进入，不再等超时
+ *   2. https://localhost/app100/index.html 链接错误 404
+ *      -> shouldInterceptRequest / handle 返回 >=400 时，从本地回填 200
+ *
+ * 【附带】屏上悬浮面板，可复制日志，无需任何权限
  */
 public class Hook implements IXposedHookLoadPackage {
 
@@ -37,6 +42,7 @@ public class Hook implements IXposedHookLoadPackage {
     static final String CDNITEM = "com.nowheregames.resproxy.ResProxy$CDNItem";
 
     static final boolean FIX_404 = true;
+    static final boolean SKIP_NETWORK = true;
 
     static Context CTX;
 
@@ -46,21 +52,17 @@ public class Hook implements IXposedHookLoadPackage {
         final ClassLoader cl = lp.classLoader;
 
         try {
-
-        // ---- Context + 面板轮询 ----
-        try {
             XposedHelpers.findAndHookMethod(Application.class, "attach", Context.class,
                     new XC_MethodHook() {
                         @Override protected void afterHookedMethod(MethodHookParam p) {
                             CTX = (Context) p.args[0];
                             L.bind(CTX);
-                            L.i("模块已注入 " + GAME);
+                            L.i("模块已注入");
                             HUD.startLoop();
                         }
                     });
         } catch (Throwable t) { L.e("attach", t); }
 
-        // Activity 直接挂载（轮询的补充）
         try {
             XposedBridge.hookAllMethods(Activity.class, "onCreate", new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam p) {
@@ -74,11 +76,9 @@ public class Hook implements IXposedHookLoadPackage {
             });
         } catch (Throwable t) { L.e("hook Activity", t); }
 
-        // ---- resproxy ----
         try {
             Class<?> rp = XposedHelpers.findClass(RESPROXY, cl);
-            L.i("找到 " + RESPROXY);
-
+            L.i("找到 ResProxy");
             hookStart(rp);
             hookDetect(rp);
             hookIntercept(rp);
@@ -90,25 +90,22 @@ public class Hook implements IXposedHookLoadPackage {
         L.i("=== hooks ready ===");
     }
 
-    // =============================================================
-    // A1. Start：清空 CDN 列表 -> 不走网络探测，直接用 assets 本地池
-    // =============================================================
+    // ---- 修复1a: CDN 探测清空 ----
     private void hookStart(Class<?> rp) {
         try {
             XposedBridge.hookAllMethods(rp, "Start", new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam p) {
+                    if (!SKIP_NETWORK) return;
                     try {
                         Object arr = p.args[0];
                         int len = (arr == null) ? 0 : Array.getLength(arr);
-                        Class<?> itemCls = Class.forName(CDNITEM, false,
-                                rp.getClassLoader());
-                        Object empty = Array.newInstance(itemCls, 0);
-                        p.args[0] = empty;
-                        L.i("Start: CDN " + len + " 项 -> 0 项，跳过网络探测");
-                    } catch (Throwable t) { L.e("Start 清CDN", t); }
+                        Class<?> itemCls = Class.forName(CDNITEM, false, rp.getClassLoader());
+                        p.args[0] = Array.newInstance(itemCls, 0);
+                        L.i("修复: CDN " + len + " 项 -> 0 项，跳过网络探测");
+                    } catch (Throwable t) { L.e("清CDN", t); }
                 }
                 @Override protected void afterHookedMethod(MethodHookParam p) {
-                    L.i("Start -> " + p.getResult() + "  (realm=" + p.args[2] + ")");
+                    L.i("Start -> " + p.getResult() + "  realm=" + p.args[2]);
                 }
             });
         } catch (Throwable t) { L.e("hook Start", t); }
@@ -119,12 +116,10 @@ public class Hook implements IXposedHookLoadPackage {
                     L.i("NativeStart -> " + p.getResult());
                 }
             });
-        } catch (Throwable t) {}
+        } catch (Throwable t) { }
     }
 
-    // =============================================================
-    // A2. DetectUpdate：完全短路，不调用 native（native 会去 CDN 联网等超时）
-    // =============================================================
+    // ---- 修复1b: DetectUpdate 短路，不停留在联网等待 ----
     private void hookDetect(Class<?> rp) {
         try {
             XposedBridge.hookAllMethods(rp, "DetectUpdate", new XC_MethodReplacement() {
@@ -132,37 +127,36 @@ public class Hook implements IXposedHookLoadPackage {
                     try {
                         String idx = String.valueOf(p.args[0]);
                         Object cb = p.args[1];
-                        L.i("DetectUpdate(" + idx + ") 短路 -> Run(0,0)，不发网络请求");
-                        XposedHelpers.callMethod(cb, "Run", 0, 0);
-                        return null;
-                    } catch (Throwable t) {
-                        L.e("DetectUpdate 短路", t);
-                        return null;
-                    }
+                        if (SKIP_NETWORK) {
+                            L.i("修复: DetectUpdate(" + idx + ") 不发网络，直接回调 Run(0,0)");
+                            XposedHelpers.callMethod(cb, "Run", 0, 0);
+                            return null;
+                        }
+                    } catch (Throwable t) { L.e("DetectUpdate", t); }
+                    return null;
                 }
             });
             L.i("hook DetectUpdate ok");
         } catch (Throwable t) { L.e("hook DetectUpdate", t); }
 
-        // 兜底：万一短路没生效，Lambda0 那层也把 bytes 钉成 0
         try {
             Class<?> lam = XposedHelpers.findClass(LAMBDA0, rp.getClassLoader());
             XposedBridge.hookAllMethods(lam, "Run", new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam p) {
                     try {
-                        String idx = String.valueOf(XposedHelpers.getObjectField(p.thisObject, "f$1"));
                         int b = ((Number) p.args[0]).intValue();
-                        if (b != 0) L.i("Lambda0 " + idx + " bytes=" + b + " ->0");
-                        p.args[0] = 0;
-                    } catch (Throwable t) {}
+                        if (b != 0) {
+                            String idx = String.valueOf(XposedHelpers.getObjectField(p.thisObject, "f$1"));
+                            L.i("兜底: Lambda0 " + idx + " bytes=" + b + " ->0");
+                            p.args[0] = 0;
+                        }
+                    } catch (Throwable t) { }
                 }
             });
         } catch (Throwable t) { L.e("hook Lambda0", t); }
     }
 
-    // =============================================================
-    // B. 404 回填
-    // =============================================================
+    // ---- 修复2: 404 本地回填 ----
     private void hookIntercept(Class<?> rp) {
         try {
             XposedBridge.hookAllMethods(rp, "shouldInterceptRequest", new XC_MethodHook() {
@@ -174,7 +168,10 @@ public class Hook implements IXposedHookLoadPackage {
                         L.i("< " + shortUrl(u) + " => " + status(r));
                         if (FIX_404 && isErr(r) && u != null) {
                             Object fix = serve(u);
-                            if (fix != null) { p.setResult(fix); L.i("  ★ 回填 200: " + shortUrl(u)); }
+                            if (fix != null) {
+                                p.setResult(fix);
+                                L.i("修复: 回填 200 " + shortUrl(u));
+                            }
                         }
                     } catch (Throwable t) { L.e("intercept", t); }
                 }
@@ -190,12 +187,15 @@ public class Hook implements IXposedHookLoadPackage {
                         L.i("handle " + shortUrl(u) + " => " + status(r));
                         if (FIX_404 && isErr(r)) {
                             Object fix = serve(u);
-                            if (fix != null) { p.setResult(fix); L.i("  ★ 回填 200: " + shortUrl(u)); }
+                            if (fix != null) {
+                                p.setResult(fix);
+                                L.i("修复: 回填 200 " + shortUrl(u));
+                            }
                         }
-                    } catch (Throwable t) {}
+                    } catch (Throwable t) { }
                 }
             });
-        } catch (Throwable t) {}
+        } catch (Throwable t) { }
     }
 
     private void hookExecute(Class<?> rp) {
@@ -205,22 +205,29 @@ public class Hook implements IXposedHookLoadPackage {
                     L.i("> " + p.args[0] + " " + p.args[1]);
                 }
             });
-        } catch (Throwable t) {}
+        } catch (Throwable t) { }
     }
 
     // =============================================================
     private static Object serve(String url) {
         if (url == null || CTX == null) return null;
-        String path = null, idx = "";
+        String path;
+        String idx = "";
         try {
             int i = url.indexOf("://");
             String rest = url.substring(i + 3);
             int s1 = rest.indexOf('/');
             String after = rest.substring(s1 + 1);
             int s2 = after.indexOf('/');
-            if (s2 > 0) { idx = after.substring(0, s2); path = after.substring(s2 + 1); }
-            else { idx = after; path = "index.html"; }
+            if (s2 > 0) {
+                idx = after.substring(0, s2);
+                path = after.substring(s2 + 1);
+            } else {
+                idx = after;
+                path = "index.html";
+            }
         } catch (Throwable t) { return null; }
+
         if (path == null || path.isEmpty()) path = "index.html";
         int q = path.indexOf('?');
         if (q >= 0) path = path.substring(0, q);
@@ -233,8 +240,9 @@ public class Hook implements IXposedHookLoadPackage {
                 byte[] b = readAll(is);
                 L.i("  来源 assets/" + ap + " " + b.length + "B");
                 return resp(mime(path), b);
-            } catch (Throwable ignore) {}
+            } catch (Throwable ignore) { }
         }
+
         String[] rels = { "rescache/" + idx + "/" + path, "rescache/" + path };
         File[] roots = { CTX.getFilesDir(), CTX.getExternalFilesDir(null), CTX.getCacheDir() };
         for (String rel : rels) {
@@ -246,7 +254,7 @@ public class Hook implements IXposedHookLoadPackage {
                         byte[] b = readAll(new FileInputStream(f));
                         L.i("  来源 " + f.getAbsolutePath() + " " + b.length + "B");
                         return resp(mime(path), b);
-                    } catch (Throwable ignore) {}
+                    } catch (Throwable ignore) { }
                 }
             }
         }
@@ -259,7 +267,7 @@ public class Hook implements IXposedHookLoadPackage {
         byte[] buf = new byte[8192];
         int n;
         while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
-        try { is.close(); } catch (Throwable ignore) {}
+        try { is.close(); } catch (Throwable ignore) { }
         return bos.toByteArray();
     }
 
@@ -296,7 +304,7 @@ public class Hook implements IXposedHookLoadPackage {
                 Field f2 = WebResourceResponse.class.getDeclaredField("mReasonPhrase");
                 f2.setAccessible(true);
                 reason = f2.get(r);
-            } catch (Throwable ignore) {}
+            } catch (Throwable ignore) { }
             return code + " " + reason;
         } catch (Throwable t) { return r.getClass().getSimpleName(); }
     }
