@@ -76,6 +76,11 @@ public class Hook implements IXposedHookLoadPackage {
             });
         } catch (Throwable t) { L.e("hook Activity", t); }
 
+        // ---- 功能2：伪装成无网络（含 WiFi 断开） ----
+        try {
+            Net.install(cl);
+        } catch (Throwable t) { L.e("Net.install", t); }
+
         try {
             Class<?> rp = XposedHelpers.findClass(RESPROXY, cl);
             L.i("找到 ResProxy");
