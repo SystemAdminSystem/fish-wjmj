@@ -25,69 +25,96 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.Locale;
 
-/**
- * 应用内悬浮面板 —— addView 到 Activity.decorView，游戏自己的窗口。
- * 不需要 SYSTEM_ALERT_WINDOW，不需要 root，不需要任何权限。
- */
 public final class HUD {
 
-    private static final int MAX = 1200;
+    private static final int MAX = 1500;
     private static final String TAG = "fish_hud_panel";
     private static final String TAG_BALL = "fish_hud_ball";
 
     private static final ArrayList<String> BUF = new ArrayList<>();
     private static final SimpleDateFormat F = new SimpleDateFormat("HH:mm:ss", Locale.US);
+    private static final Handler H = new Handler(Looper.getMainLooper());
 
     private static Activity ACT;
     private static LinearLayout PANEL;
     private static TextView BALL;
     private static TextView TEXT;
     private static ScrollView SCROLL;
-    private static Handler H;
+    private static boolean LOOP;
 
-    static {
-        H = new Handler(Looper.getMainLooper());
-    }
-
-    // ================================================================
-    public static void add(String s) {
+    public static void add(final String s) {
         if (s == null) return;
-        String line = F.format(new Date()) + "  " + s;
+        final String line = F.format(new Date()) + "  " + s;
         synchronized (BUF) {
             BUF.add(line);
             while (BUF.size() > MAX) BUF.remove(0);
         }
-        H.post(new Runnable() {
-            @Override public void run() { render(); }
-        });
+        H.post(new Runnable() { @Override public void run() { render(); } });
     }
 
-    // ================================================================
-    public static void attach(final Activity a) {
+    public static void attach(Activity a) {
         if (a == null) return;
         ACT = a;
-        final Activity act = a;
         H.post(new Runnable() {
             @Override public void run() {
-                try { build(act); } catch (Throwable t) { add("HUD build fail: " + t); }
+                try { build(); } catch (Throwable t) { add("HUD.fail " + t); }
             }
         });
     }
 
-    // ================================================================
+    /** 不依赖任何 hook 的挂载方式：轮询 ActivityThread.mActivities */
+    public static synchronized void startLoop() {
+        if (LOOP) return;
+        LOOP = true;
+        H.postDelayed(new Runnable() {
+            int n = 0;
+            @Override public void run() {
+                n++;
+                try {
+                    Activity a = top();
+                    if (a != null) attach(a);
+                } catch (Throwable ignore) {}
+                if (n < 200) H.postDelayed(this, 250);
+            }
+        }, 200);
+    }
+
+    private static Activity top() {
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object cur = at.getMethod("currentActivityThread").invoke(null);
+            java.lang.reflect.Field fm = at.getDeclaredField("mActivities");
+            fm.setAccessible(true);
+            Object mapObj = fm.get(cur);
+            if (!(mapObj instanceof java.util.Map)) return null;
+            Activity best = null;
+            for (Object rec : ((java.util.Map<?, ?>) mapObj).values()) {
+                try {
+                    java.lang.reflect.Field fa = rec.getClass().getDeclaredField("activity");
+                    fa.setAccessible(true);
+                    Object a = fa.get(rec);
+                    if (a instanceof Activity) {
+                        Activity act = (Activity) a;
+                        if (!act.isFinishing()) best = act;
+                    }
+                } catch (Throwable ignore) {}
+            }
+            return best;
+        } catch (Throwable t) { return null; }
+    }
+
     private static int dp(float v) {
         return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
                 ACT.getResources().getDisplayMetrics());
     }
 
-    private static void build(Activity a) {
-        ACT = a;
+    private static void build() {
+        Activity a = ACT;
+        if (a == null) return;
         ViewGroup root = (ViewGroup) a.getWindow().getDecorView();
         if (root == null) return;
-
         if (root.findViewWithTag(TAG) != null) { render(); return; }
 
-        // ================= 面板 =================
         LinearLayout panel = new LinearLayout(a);
         panel.setTag(TAG);
         panel.setOrientation(LinearLayout.VERTICAL);
@@ -96,12 +123,11 @@ public final class HUD {
         panel.setElevation(dp(16));
 
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                dp(310), dp(250), Gravity.TOP | Gravity.END);
-        lp.topMargin = dp(48);
-        lp.rightMargin = dp(6);
+                dp(320), dp(260), Gravity.TOP | Gravity.END);
+        lp.topMargin = dp(44);
+        lp.rightMargin = dp(4);
         panel.setLayoutParams(lp);
 
-        // ---------- 标题栏（拖动） ----------
         LinearLayout bar = new LinearLayout(a);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
@@ -110,8 +136,7 @@ public final class HUD {
         title.setText("鱼の日志");
         title.setTextColor(0xFF7FD4FF);
         title.setTextSize(13);
-        bar.addView(title, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        bar.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         bar.addView(mkBtn(a, "复制", new View.OnClickListener() {
             @Override public void onClick(View v) { copyAll(v.getContext()); }
@@ -126,28 +151,25 @@ public final class HUD {
             @Override public void onClick(View v) { collapse(true); }
         }));
 
-        final View dragTarget = panel;
+        final View dragT = panel;
         bar.setOnTouchListener(new View.OnTouchListener() {
             float sx, sy, ox, oy;
             @Override public boolean onTouch(View v, MotionEvent e) {
                 switch (e.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
                         sx = e.getRawX(); sy = e.getRawY();
-                        ox = dragTarget.getX(); oy = dragTarget.getY();
+                        ox = dragT.getX(); oy = dragT.getY();
                         return true;
                     case MotionEvent.ACTION_MOVE:
-                        dragTarget.setX(ox + (e.getRawX() - sx));
-                        dragTarget.setY(oy + (e.getRawY() - sy));
+                        dragT.setX(ox + (e.getRawX() - sx));
+                        dragT.setY(oy + (e.getRawY() - sy));
                         return true;
                 }
                 return false;
             }
         });
+        panel.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(30)));
 
-        panel.addView(bar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(30)));
-
-        // ---------- 日志 ----------
         SCROLL = new ScrollView(a);
         TEXT = new TextView(a);
         TEXT.setTextColor(0xFFDCE8F0);
@@ -155,10 +177,8 @@ public final class HUD {
         TEXT.setTypeface(Typeface.MONOSPACE);
         TEXT.setTextIsSelectable(true);
         SCROLL.addView(TEXT);
-        panel.addView(SCROLL, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        panel.addView(SCROLL, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // ================= 收起后小球 =================
         TextView ball = new TextView(a);
         ball.setTag(TAG_BALL);
         ball.setText("鱼");
@@ -166,10 +186,9 @@ public final class HUD {
         ball.setTextColor(0xFF7FD4FF);
         ball.setGravity(Gravity.CENTER);
         ball.setBackground(new ColorDrawable(0xEE0A0E12));
-        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
-                dp(42), dp(42), Gravity.TOP | Gravity.END);
-        blp.topMargin = dp(48);
-        blp.rightMargin = dp(6);
+        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(dp(42), dp(42), Gravity.TOP | Gravity.END);
+        blp.topMargin = dp(44);
+        blp.rightMargin = dp(4);
         ball.setLayoutParams(blp);
         ball.setVisibility(View.GONE);
         ball.setOnClickListener(new View.OnClickListener() {
@@ -178,7 +197,6 @@ public final class HUD {
 
         root.addView(panel);
         root.addView(ball);
-
         PANEL = panel;
         BALL = ball;
         render();
@@ -215,8 +233,9 @@ public final class HUD {
             for (int i = start; i < BUF.size(); i++) sb.append(BUF.get(i)).append('\n');
         }
         TEXT.setText(sb.toString());
-        if (SCROLL != null) SCROLL.post(new Runnable() {
-            @Override public void run() { SCROLL.fullScroll(View.FOCUS_DOWN); }
+        final ScrollView sc = SCROLL;
+        if (sc != null) sc.post(new Runnable() {
+            @Override public void run() { sc.fullScroll(View.FOCUS_DOWN); }
         });
     }
 
@@ -228,12 +247,11 @@ public final class HUD {
             for (String s : BUF) sb.append(s).append('\n');
         }
         try {
-            ClipboardManager cm = (ClipboardManager)
-                    ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+            ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
             cm.setPrimaryClip(ClipData.newPlainText("fish", sb.toString()));
             Toast.makeText(ctx, "已复制 " + n + " 行", Toast.LENGTH_SHORT).show();
         } catch (Throwable t) {
-            Toast.makeText(ctx, "复制失败: " + t, Toast.LENGTH_SHORT).show();
+            Toast.makeText(ctx, "复制失败", Toast.LENGTH_SHORT).show();
         }
     }
 }
