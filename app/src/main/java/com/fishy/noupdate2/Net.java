@@ -43,7 +43,7 @@ final class Net {
         wifi();
         dns();
         cordova(cl);
-        L.h("Net: 已伪装为「无网络 / WiFi 断开」");
+        L.i("Net: 已伪装为「无网络 / WiFi 断开」");
     }
 
     // =============================================================
@@ -102,7 +102,7 @@ final class Net {
             });
         } catch (Throwable t) { }
 
-        L.h("Net: ConnectivityManager -> 无网络");
+        L.i("Net: ConnectivityManager -> 无网络");
     }
 
     // =============================================================
@@ -137,7 +137,7 @@ final class Net {
             });
         } catch (Throwable t) { }
 
-        L.h("Net: WifiManager -> 已关闭");
+        L.i("Net: WifiManager -> 已关闭");
     }
 
     // =============================================================
@@ -148,7 +148,7 @@ final class Net {
                     String host = null;
                     try { host = String.valueOf(p.args[0]); } catch (Throwable t) { return; }
                     if (kill(host)) {
-                        L.h("Net: 断 DNS " + host);
+                        L.i("Net: 断 DNS " + host);
                         p.setThrowable(new UnknownHostException(host));
                     }
                 }
@@ -165,7 +165,7 @@ final class Net {
             });
         } catch (Throwable t) { }
 
-        L.h("Net: DNS -> CDN 域名直接解析失败");
+        L.i("Net: DNS -> CDN 域名直接解析失败");
     }
 
     private static boolean kill(String host) {
@@ -189,7 +189,7 @@ final class Net {
                     return "none";
                 }
             });
-            L.h("Net: Cordova network-information -> none");
+            L.i("Net: Cordova network-information -> none");
         } catch (Throwable t) { }
     }
 }
